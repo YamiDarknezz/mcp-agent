@@ -24,11 +24,25 @@ class ChannelKeyStore:
         self.service = "Relay channel " + hashlib.sha256(origin.encode("ascii")).hexdigest()
         self.backend = backend or DeviceVault(origin).backend
 
-    def save(self, channel_id: str, key: bytes):
-        self.backend.set_password(self.service, channel_id, crypto.b64(key))
+    def save(self, channel_id: str, key: bytes, key_id: str | None = None):
+        encoded = crypto.b64(key)
+        self.backend.set_password(self.service, channel_id, encoded)
+        if key_id:
+            self.backend.set_password(self.service, f"{channel_id}:{key_id}", encoded)
+            self.backend.set_password(self.service, f"{channel_id}:active", key_id)
 
-    def load(self, channel_id: str) -> bytes | None:
-        value = self.backend.get_password(self.service, channel_id)
+    def active_key_id(self, channel_id: str) -> str | None:
+        try:
+            return self.backend.get_password(self.service, f"{channel_id}:active")
+        except Exception:
+            return None
+
+    def load(self, channel_id: str, key_id: str | None = None) -> bytes | None:
+        entry = f"{channel_id}:{key_id}" if key_id else channel_id
+        try:
+            value = self.backend.get_password(self.service, entry)
+        except Exception:
+            raise IdentityError("No se pudo leer la clave del canal desde el almacén seguro.") from None
         if value is None:
             return None
         return crypto.unb64(value, crypto.KEY_SIZE)
@@ -50,9 +64,16 @@ class TrustedDeviceStore:
         if not expected or not hmac.compare_digest(expected, actual):
             raise IdentityError("Dispositivo no verificado o clave modificada; compara la huella fuera de Relay.")
 
+    def unpin(self, device_id: str):
+        try:
+            self.backend.delete_password(self.service, device_id)
+        except Exception:
+            raise IdentityError("No se encontró una huella fijada para este dispositivo.") from None
+
     def pin(self, device_id: str, auth: bytes, encryption: bytes, confirmed_fingerprint: str):
+        normalized = confirmed_fingerprint.replace("-", "").replace(" ", "").lower()
         actual = crypto.device_fingerprint(auth, encryption)
-        if not hmac.compare_digest(actual, confirmed_fingerprint.lower()):
+        if not hmac.compare_digest(actual, normalized):
             raise IdentityError("La huella confirmada no coincide con el dispositivo.")
         try:
             previous = self.backend.get_password(self.service, device_id)
@@ -65,19 +86,30 @@ class TrustedDeviceStore:
             raise IdentityError("No se pudo guardar la confianza del dispositivo.") from None
 
 
+def format_fingerprint(fingerprint: str) -> str:
+    """Group a hex fingerprint in 4-character blocks for easy human comparison."""
+    clean = fingerprint.replace("-", "").replace(" ", "").lower()
+    return "-".join(clean[i:i + 4] for i in range(0, len(clean), 4))
+
+
 def public_device_fingerprint(device: dict[str, Any], origin: str) -> str:
     encryption = _verified_public(device, origin)
     return crypto.device_fingerprint(crypto.unb64(device["authentication_key"], 32), encryption)
 
 
-def trust_device(origin: str, device_id: str, fingerprint: str):
-    device = next((d for d in list_devices(origin)["devices"] if d["id"] == device_id), None)
+def trust_device(origin: str, device_id: str, fingerprint: str, channel_id: str | None = None):
+    catalog = list_channel_devices(origin, channel_id)["devices"] if channel_id else list_devices(origin)["devices"]
+    device = next((d for d in catalog if d["id"] == device_id), None)
     if device is None:
         raise IdentityError("No se encontró el dispositivo activo.")
     encryption = _verified_public(device, origin)
     TrustedDeviceStore(origin).pin(
         device_id, crypto.unb64(device["authentication_key"], 32), encryption, fingerprint,
     )
+
+
+def untrust_device(origin: str, device_id: str):
+    TrustedDeviceStore(origin).unpin(device_id)
 
 
 def _trusted_public(device: dict[str, Any], origin: str, local_key) -> bytes:
@@ -123,6 +155,64 @@ def list_devices(origin: str) -> dict[str, Any]:
     if key is None:
         raise IdentityError("Esta laptop no está registrada en Relay.")
     return request_json(origin, "/v1/devices/list", _signed(origin, key, {}))
+
+
+def list_channel_devices(origin: str, channel_id: str) -> dict[str, Any]:
+    key = DeviceVault(origin).load()
+    if key is None:
+        raise IdentityError("Esta laptop no está registrada en Relay.")
+    return request_json(
+        origin, "/v1/keys/channel-devices", _signed(origin, key, {"channel_id": channel_id}),
+    )
+
+
+def pending_rotations(origin: str) -> dict[str, Any]:
+    key = DeviceVault(origin).load()
+    if key is None:
+        raise IdentityError("Esta laptop no está registrada en Relay.")
+    return request_json(origin, "/v1/keys/pending-rotations", _signed(origin, key, {}))
+
+
+def rotate(
+    origin: str, channel_id: str, replaces_key_id: str | None = None, recipients: list[str] | None = None
+) -> dict[str, Any]:
+    """Generate and publish a new channel key, replacing the active one."""
+    key = DeviceVault(origin).load()
+    if key is None:
+        raise IdentityError("Esta laptop no está registrada en Relay.")
+    store = ChannelKeyStore(origin)
+    old_key_id = replaces_key_id or store.active_key_id(channel_id)
+    if not old_key_id:
+        fetched = request_json(origin, "/v1/keys/fetch", _signed(origin, key, {"channel_id": channel_id}))
+        old_key_id = fetched["key_id"]
+    devices = list_channel_devices(origin, channel_id)["devices"]
+    targets = recipients if recipients is not None else [d["id"] for d in devices if d.get("encryption_key")]
+    selected = [d for d in devices if d["id"] in targets and d.get("encryption_key")]
+    if not selected or set(targets) != {d["id"] for d in selected}:
+        raise IdentityError("Hay destinatarios inexistentes o sin clave de cifrado publicada.")
+    new_key = crypto.new_channel_key()
+    new_key_id = str(uuid4())
+    envelopes = {}
+    for device in selected:
+        recipient_public = crypto.load_public(_trusted_public(device, origin, key))
+        envelope = crypto.wrap_channel_key(
+            key.encryption_private(), recipient_public, new_key,
+            channel_id, key.device_id, device["id"],
+        )
+        envelopes[device["id"]] = crypto.sign_envelope(
+            key.private, envelope, channel_id, new_key_id, key.device_id, device["id"],
+        )
+    result = request_json(
+        origin, "/v1/keys/rotate",
+        _signed(origin, key, {
+            "channel_id": channel_id,
+            "key_id": new_key_id,
+            "replaces_key_id": old_key_id,
+            "envelopes": envelopes,
+        }),
+    )
+    store.save(channel_id, new_key, new_key_id)
+    return {**result, "recipients": sorted(envelopes)}
 
 
 def _verified_public(device: dict[str, Any], origin: str) -> bytes:
@@ -176,7 +266,7 @@ def share(
         "channel_id": channel_id, "key_id": key_id, "envelopes": envelopes,
     })
     result = request_json(origin, "/v1/keys/publish", body)
-    store.save(channel_id, channel_key)
+    store.save(channel_id, channel_key, key_id)
     return {**result, "recipients": sorted(envelopes)}
 
 
@@ -204,7 +294,7 @@ def load(origin: str, channel_id: str) -> dict[str, Any]:
         key.encryption_private(), envelope,
         result["channel_id"], result["sender_device_id"], key.device_id,
     )
-    ChannelKeyStore(origin).save(channel_id, channel_key)
+    ChannelKeyStore(origin).save(channel_id, channel_key, result["key_id"])
     return {
         "channel_id": result["channel_id"],
         "key_id": result["key_id"],
@@ -225,6 +315,12 @@ def ensure(origin: str, channel_id: str) -> dict[str, Any]:
         except IdentityError:
             return {"status": "already_local", "channel_id": channel_id, "key_id": None}
         return {"status": "already_local", **result}
+    try:
+        loaded = load(origin, channel_id)
+        return {"status": "loaded", **loaded}
+    except IdentityError as error:
+        if error.status not in (None, 404):
+            raise
     shared = share(origin, channel_id)
     loaded = load(origin, channel_id)
     return {

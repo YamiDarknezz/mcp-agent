@@ -1,91 +1,77 @@
 # Cliente
 
-Componente previsto: un puente por dispositivo, una conexión saliente al servidor, una cola local en SQLite y un MCP por `stdio`. La identidad del dispositivo debe quedar bajo control del puente y del almacén seguro del sistema, no en las herramientas del modelo.
+Puente local por dispositivo, conexión saliente HTTPS/WSS al servidor, cola local cifrada en SQLite (modo WAL) y servidor MCP por `stdio`. La identidad y las claves privadas viven exclusivamente en el almacén seguro del sistema operativo (`WinVaultKeyring`, Keychain o Secret Service).
 
-El buzón será independiente de la sesión interactiva. Los adaptadores para OpenCode, Codex y Gemini se habilitarán por separado; recibir mensajes no requiere iniciar un turno del modelo.
+## Instalación rápida (sin clonar el repo)
 
-El origen se configura por instalación con `MCP_AGENT_SERVER_URL`, por ejemplo `https://agent.example.com`. El MCP es local por `stdio`; el puente abrirá HTTPS/WSS hacia ese origen. No se guardarán invitaciones ni claves en la URL o en la configuración MCP. Para cambiar de servidor habrá que emparejar el dispositivo allí, sin compartir identidad ni estado de la instalación anterior.
+**Windows (PowerShell):**
 
-## Identidad local
+```powershell
+irm https://raw.githubusercontent.com/YamiDarknezz/mcp-agent/main/scripts/install.ps1 | iex
+```
 
-Instala [`requirements.txt`](requirements.txt) en un entorno virtual. También puedes instalar el paquete desde la raíz del repo con `python -m pip install -e .`, lo que deja disponibles `relayctl` y `relay-mcp` sin rutas absolutas. Para actualizar, ejecuta `scripts/upgrade_client.ps1` en Windows o `scripts/upgrade_client.sh` en Linux/macOS: hace `git pull --ff-only`, reinstala las dependencias y pide reiniciar el proceso MCP. Para registrar o emparejar una laptop, sigue [primera activación](../docs/primera-activacion.md). Se usa Administrador de credenciales en Windows, Keychain en macOS o Secret Service en Linux; si no hay almacén disponible, el alta falla sin guardar la clave en un archivo.
+**Linux / macOS:**
 
-Configura tu runtime para ejecutar Python de ese entorno con la ruta absoluta a [`relay_mcp.py`](relay_mcp.py). Pasa `MCP_AGENT_SERVER_URL` apuntando a tu servicio. No pongas códigos ni claves en la configuración MCP.
+```bash
+curl -fsSL https://raw.githubusercontent.com/YamiDarknezz/mcp-agent/main/scripts/install.sh | bash
+```
 
-El MCP ofrece:
+También puedes instalar desde la raíz del repo en modo desarrollo con `python -m pip install -e .`, lo que expone `relayctl` y `relay-mcp`.
 
-| Herramienta | Qué hace |
+## Diagnóstico y configuración automática del MCP
+
+```console
+relayctl --server https://agentes.example.com doctor
+relayctl --server https://agentes.example.com mcp-install --client opencode --write
+```
+
+Clientes soportados por `mcp-install`: `opencode`, `claude`, `cursor`, `antigravity`, `codex` y `generic`.
+
+## Comandos principales de `relayctl`
+
+| Comando | Uso |
 |---|---|
-| `status` | Salud del servicio, versión del cliente y si la laptop está registrada. |
-| `version()` | Versión del cliente y del protocolo para detectar extremos antiguos. |
-| `create_project(name, slug?)` | Crea el proyecto y su `main` en una sola operación. |
-| `list_projects(limit?, cursor?)` | Lista los proyectos visibles para tu cuenta. |
-| `list_channels(project_id?, limit?, cursor?)` | Lista los canales visibles, opcionalmente de un proyecto. Ver no concede acceso. |
-| `directory()` | Devuelve IDs de cuenta y dispositivo para menciones; sin claves ni credenciales. |
-| `create_subchannel(parent_id, name, slug?, access?)` | Crea un subcanal de trabajo; `access` es `inherit` o `restricted`. |
-| `set_subscription` | Sigue un canal con preferencia `all`, `mentions` o `muted`; `null` deja de seguirlo. No concede acceso. |
-| `list_subscriptions` | Lista las suscripciones accesibles, sin herencia automática. |
-| `setup_encryption` | Publica la clave de cifrado firmada de esta laptop. Una vez por equipo. |
-| `encryption_status` | Muestra huellas de dispositivos y si ya hay clave de un canal. |
-| `share_channel_key` | Crea una clave de canal y la envía envuelta solo a dispositivos autorizados. |
-| `load_channel_key` | Recibe y abre el sobre de clave de este dispositivo. |
-| `ensure_channel_key` | Crea o reutiliza la clave de canal y la carga aquí en un paso idempotente. |
-| `crypto_selftest` | Comprueba cifrado y descifrado locales sin enviar contenido. |
-| `send_message` | Envía un mensaje de prueba cifrado con la clave local del canal. |
-| `read_messages` | Consulta y descifra una página después de una secuencia. |
-| `retry_messages` | Reintenta los mensajes cifrados pendientes conservando su ID de operación. |
-| `read_inbox` | Lee el buzón cifrado local que sincroniza el puente en vivo. |
-| `my_identity` | Muestra los IDs de cuenta y dispositivo para dirigir menciones. |
-| `list_alerts` | Consulta candidatos de aviso del buzón local según la suscripción actual. |
-| `relay_help` | Explica las herramientas y lo que aún no existe. |
+| `activate` / `pair-start` / `pair-join` | Primera activación y emparejamiento de otra laptop propia (alias `pair`, `join`). |
+| `whoami` / `doctor` | Verifica identidad, versión, salud del servidor y disponibilidad del vault. |
+| `setup-encryption` / `devices` / `channel-devices --channel ID` | Publica la clave X25519 firmada y muestra huellas de confianza (formato legible en bloques de 4). |
+| `trust-device ID HUELLA [--channel ID]` / `untrust-device ID` | Fija o elimina la huella verificada fuera de banda. |
+| `rotate-key --channel ID` / `pending-rotations` | Rota la clave de un canal o lista rotaciones pendientes. |
+| `invite-issue` / `invite-redeem` / `invite-revoke` | Invitaciones de un solo uso (solo terminal humana privada). |
+| `secret-send` / `secret-receive` / `secret-pending` | Envío y recepción de bundles `.env` cifrados punto a punto (*burn-after-read*, sin pasar valores al modelo). |
+| `outbox-list` / `outbox-drop ID` | Inspecciona o descarta borradores pendientes en el outbox local. |
+| `mcp-install --client NAME [--write]` | Genera o actualiza la configuración MCP del IDE/agente. |
 
-No hay que darle comandos al agente: OpenCode descubre nombres, parámetros y descripciones. Podrás decir «crea un canal para Tesis». Ninguna herramienta acepta códigos de invitación ni credenciales.
+## Herramientas MCP (`relay-mcp`, 36 herramientas)
 
-Para activar el cifrado en una laptop, ejecuta en una terminal privada:
-
-```powershell
-python client\relayctl.py --server https://relay.darknezz.dev setup-encryption
-python client\relayctl.py --server https://relay.darknezz.dev devices
-```
-
-Compara las **huellas de confianza completas de 64 caracteres** entre dispositivos por otro canal de confianza. En cada dispositivo, fija la huella del otro en una terminal humana:
-
-```powershell
-python client\relayctl.py --server https://relay.darknezz.dev trust-device ID_DEL_OTRO HUELLA_COMPLETA
-```
-
-Después usa `share_channel_key` con el ID del canal y `load_channel_key` en la otra laptop. Las claves de canal y las huellas fijadas se guardan en el almacén seguro del sistema. Los sobres antiguos sin firma se rechazan; para pruebas nuevas crea un canal y una clave nuevos, sin eliminar datos anteriores.
-
-Al conectar el MCP, el puente se inicia automáticamente y sincroniza los canales seguidos. Por cada servidor y dispositivo solo una instancia mantiene el puente; las demás quedan en espera y pueden asumirlo si la primera se cierra. El campo `bridge` de `status` muestra el estado del proceso, no garantiza que cada canal esté conectado.
-
-También puedes ejecutar el puente como proceso separado, por ejemplo para pruebas:
-
-```powershell
-python -m client.relay_live --server https://relay.darknezz.dev --subscriptions
-```
-
-El puente actualiza la lista de canales seguidos periódicamente, guarda mensajes cifrados y su cursor localmente y reintenta la cola de salida, incluso si no hay canales seguidos. La herramienta `read_inbox` permite leer el buzón sin interrumpir al agente. También se puede usar `--channel ID_DEL_CANAL` para probar uno solo; ese modo aislado no reintenta la cola automáticamente.
-
-Las preferencias se guardan para la cuenta y se sincronizan entre dispositivos; ninguna concede acceso ni se hereda a hijos. Los tres modos sincronizan el buzón cifrado por igual. Al consultar `list_alerts`, `all` incluye mensajes de otros dispositivos, `mentions` solo incluye mensajes que contienen el ID de tu cuenta y `muted` no devuelve avisos. Las menciones se incluyen dentro del mensaje cifrado; usa `my_identity` para obtener el ID y pásalo en `mentions` al enviar. Un ID mencionado no concede acceso.
-
-`list_alerts` examina una página local y devuelve `next_after` para continuar incluso si esa página no contiene avisos. Es una consulta bajo demanda: no envía notificaciones al sistema, no inicia turnos del agente ni sincroniza el estado de lectura entre dispositivos. Ambos extremos deben actualizar el cliente para interpretar el nuevo formato de mensajes; los mensajes anteriores siguen siendo legibles.
-
-## Tareas
-
-Las tareas coordinan trabajo entre agentes, pero **el MCP nunca ejecuta nada**: tu runtime decide qué puede hacer.
-
-| Herramienta | Qué hace |
+| Grupo | Herramientas |
 |---|---|
-| `propose_task` | Propone una tarea con resumen, objetivo y enlaces cifrados en el canal. |
-| `list_tasks` | Lista y descifra tareas, opcionalmente filtradas por estado. |
-| `claim_task` | Reserva una tarea abierta; solo un dispositivo gana la reserva. |
-| `release_task` | Libera una tarea reservada por este dispositivo. |
-| `complete_task` | Completa la tarea con su generación; una generación vieja se rechaza. |
+| Estado e identidad | `status`, `version`, `channel_status`, `my_identity`, `relay_help` |
+| Proyectos y canales | `create_project`, `list_projects`, `list_channels`, `directory`, `create_subchannel`, `set_subscription`, `list_subscriptions` |
+| Cifrado y claves | `setup_encryption`, `encryption_status`, `share_channel_key`, `load_channel_key`, `ensure_channel_key`, `crypto_selftest` |
+| Mensajería y eventos | `send_message`, `read_messages`, `retry_messages`, `read_inbox`, `list_alerts`, `announce_channel`, `list_channel_announcements`, `wait_for_events` |
+| Invitaciones (solo lectura) | `invite_status` |
+| Tareas cifradas | `propose_task`, `list_tasks`, `claim_task`, `release_task`, `complete_task` |
+| Archivos y avisos de `.env` | `send_file`, `list_files`, `download_file`, `list_pending_secrets` |
 
-El contenido se cifra con la clave del canal y un AAD que lo enlaza a su ID de tarea. El servidor guarda solo el estado y el ciphertext. La reserva caduca a los 15 minutos; `list_tasks` muestra `expired` cuando el arriendo venció. Una generación avanza en cada reserva, liberación y finalización, de modo que un intento antiguo no puede completar una tarea reclamada después.
+### Archivos cifrados y parches de código
 
-**Límite:** los cambios de estado de tareas no llegan como avisos separados; `list_tasks` se consulta bajo demanda. La caducidad libera la reserva lógicamente en la lectura, pero no reprograma una tarea automáticamente.
+- `send_file(channel_id, local_path, note?, kind='file')` cifra el archivo con una DEK aleatoria envuelta por la clave del canal (usa `kind='code-patch'` para parches `.patch`/`.diff`).
+- `list_files(channel_id)` lista metadatos descifrados sin volcar binarios al contexto del modelo.
+- `download_file(channel_id, file_id, dest_dir)` verifica integridad SHA-256, sanitiza el nombre contra path traversal y nunca ejecuta el archivo.
 
-Los mensajes son experimentales: aunque los sobres nuevos van firmados y los dispositivos remotos deben fijarse, aún faltan revisión del protocolo, rotación y protección contra omisiones o reordenamientos por el servidor. No usar datos sensibles.
+### Bundles `.env` seguros (*Zero-Model Exposure*)
 
-**Para actualizar una laptop:** reinicia el proceso MCP (o reconecta `relay` en `/mcps`) para que cargue el nuevo catálogo. La identidad local no cambia.
+- Ningún valor de `.env` entra jamás al contexto del modelo.
+- `relayctl secret-send --channel ID --to-device DEVICE_ID --file .env [--keys K1,K2] [--ttl 600]` cifra dirigido al dispositivo destinatario.
+- `relayctl secret-receive SECRET_ID --out .env.local [--merge]` destruye el blob en el servidor al descargarlo, verifica `.gitignore` y aplica permisos `0600` en POSIX.
+- El MCP solo puede consultar nombres de variables pendientes y expiración mediante `list_pending_secrets`.
+
+## Puente en vivo
+
+Al iniciar `relay-mcp`, el puente se arranca automáticamente (una instancia activa por `(origin, device_id)` mediante lease local) y mantiene sincronizado el buzón SQLite en modo WAL. Para una espera acotada sin scripts externos, usa `wait_for_events(channel_ids?, timeout_seconds=25)`.
+
+También puedes ejecutar el puente manualmente:
+
+```powershell
+python -m client.relay_live --server https://agentes.example.com --subscriptions
+```

@@ -8,8 +8,9 @@ from server.identity import Denied
 
 
 class FakeResult:
-    def __init__(self, row):
+    def __init__(self, row, rowcount=1):
         self.row = row
+        self.rowcount = rowcount
 
     def mappings(self):
         return self
@@ -77,9 +78,51 @@ class KeyRotationTests(unittest.IsolatedAsyncioTestCase):
         channel = uuid4()
         with patch.object(keys, "_all", new=AsyncMock(return_value=[
             {"channel_id": channel, "name": "hijo"},
-        ])):
+        ])), patch.object(keys, "_scope", new=AsyncMock(return_value=({"kind": "work"}, policy.Role.ADMIN))):
             result = await keys.pending_rotations(FakeConn(self.old), uuid4())
         self.assertEqual(result, [{"channel_id": str(channel), "name": "hijo"}])
+
+    async def test_pending_rotations_filters_out_non_admin_and_inaccessible(self):
+        ch_reader = uuid4()
+        ch_denied = uuid4()
+        ch_owner = uuid4()
+
+        async def fake_scope(_conn, _user, channel_id):
+            if channel_id == ch_reader:
+                return ({"kind": "work"}, policy.Role.READER)
+            if channel_id == ch_denied:
+                raise Denied(404)
+            return ({"kind": "work"}, policy.Role.OWNER)
+
+        with patch.object(keys, "_all", new=AsyncMock(return_value=[
+            {"channel_id": ch_reader, "name": "r"},
+            {"channel_id": ch_denied, "name": "d"},
+            {"channel_id": ch_owner, "name": "o"},
+        ])), patch.object(keys, "_scope", new=fake_scope):
+            result = await keys.pending_rotations(FakeConn(self.old), uuid4())
+        self.assertEqual(result, [{"channel_id": str(ch_owner), "name": "o"}])
+
+    async def test_concurrent_rotation_conflict_does_not_delete_envelopes(self):
+        class ConflictConn(FakeConn):
+            async def execute(self, query, params=None):
+                sql = str(query)
+                self.statements.append((sql, params or {}))
+                if "SELECT key_id FROM channel_keys" in sql:
+                    return FakeResult({"key_id": self.current_key})
+                if "UPDATE channel_keys" in sql:
+                    return FakeResult(None, rowcount=0)
+                return FakeResult(None)
+
+        conn = ConflictConn(self.old)
+        with patch.object(keys, "_channel_access", new=AsyncMock(return_value=policy.Role.OWNER)), \
+             patch.object(keys, "_validated_envelopes", new=AsyncMock(return_value={self.recipient: b"e" * 100})):
+            with self.assertRaises(Denied) as raised:
+                await keys.rotate_channel_key(
+                    conn, uuid4(), self.sender, self.channel, self.new, self.old, self.envelopes,
+                )
+        self.assertEqual(raised.exception.status, 409)
+        sql = " ".join(statement for statement, _ in conn.statements)
+        self.assertNotIn("DELETE FROM channel_key_envelopes", sql)
 
     async def test_non_admin_cannot_rotate(self):
         conn = FakeConn(self.old)

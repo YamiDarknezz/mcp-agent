@@ -10,7 +10,6 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import UUID, uuid4
 
-from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from sqlalchemy import text
 
@@ -159,7 +158,9 @@ async def rotate_channel_key(
     role = await _channel_access(conn, user_id, channel_id)
     if role not in (policy.Role.OWNER, policy.Role.ADMIN):
         raise identity.Denied(403)
-    current = await _one(conn, "SELECT key_id FROM channel_keys WHERE channel_id = :id", id=channel_id)
+    current = await _one(
+        conn, "SELECT key_id FROM channel_keys WHERE channel_id = :id FOR UPDATE", id=channel_id
+    )
     if current is None:
         raise identity.Denied(404)
     if str(current["key_id"]) != str(replaces_key_id):
@@ -168,12 +169,14 @@ async def rotate_channel_key(
         raise identity.Denied(422)
     clean = await _validated_envelopes(conn, envelopes, channel_id)
     now = datetime.now(UTC)
-    await conn.execute(
+    updated = await conn.execute(
         text("""UPDATE channel_keys
                 SET key_id = :new, rotated_at = :now, rotation_required = false
                 WHERE channel_id = :channel AND key_id = :old"""),
         {"new": new_key_id, "now": now, "channel": channel_id, "old": replaces_key_id},
     )
+    if updated.rowcount != 1:
+        raise identity.Denied(409)
     await conn.execute(
         text("""INSERT INTO channel_key_history (channel_id, key_id, retired_at)
                 VALUES (:channel, :old, :now) ON CONFLICT DO NOTHING"""),
@@ -204,6 +207,7 @@ async def affected_channels(conn, device_id):
             UNION
             SELECT channel_id FROM channel_memberships
             WHERE user_id = (SELECT user_id FROM devices WHERE id = :device)
+              AND role IS NOT NULL
         ),
         tree AS (
             SELECT id FROM channels WHERE id IN (SELECT channel_id FROM seeds)
@@ -228,10 +232,56 @@ async def pending_rotations(conn, user_id):
     rows = await _all(conn, """
         SELECT ck.channel_id, c.name FROM channel_keys ck
         JOIN channels c ON c.id = ck.channel_id
-        JOIN channel_memberships m ON m.channel_id = ck.channel_id AND m.user_id = :user
         WHERE ck.rotation_required
-    """, user=user_id)
-    return [{"channel_id": str(row["channel_id"]), "name": row["name"]} for row in rows]
+        ORDER BY c.name, ck.channel_id
+    """)
+    result = []
+    for row in rows:
+        try:
+            _channel, role = await _scope(conn, user_id, row["channel_id"])
+        except identity.Denied:
+            continue
+        if role in (policy.Role.OWNER, policy.Role.ADMIN):
+            result.append({"channel_id": str(row["channel_id"]), "name": row["name"]})
+    return result
+
+
+async def list_channel_devices(conn, user_id, channel_id):
+    """List active devices of every member with effective access to a channel."""
+    await _channel_access(conn, user_id, channel_id)
+    rows = await _all(
+        conn, """SELECT d.id, d.user_id, u.display_name, d.label,
+                        d.public_key, d.encryption_public_key, d.encryption_signature
+                 FROM devices d
+                 JOIN users u ON u.id = d.user_id
+                 WHERE d.revoked_at IS NULL
+                 ORDER BY u.display_name, d.created_at, d.id""",
+    )
+    access_cache = {}
+    devices = []
+    for row in rows:
+        uid = row["user_id"]
+        if uid not in access_cache:
+            try:
+                _ch, role = await _scope(conn, uid, channel_id)
+                access_cache[uid] = role
+            except identity.Denied:
+                access_cache[uid] = None
+        role = access_cache[uid]
+        if role is None:
+            continue
+        devices.append({
+            "id": str(row["id"]),
+            "account_id": str(uid),
+            "display_name": row["display_name"],
+            "label": row["label"],
+            "role": str(role),
+            "authentication_key": _b64(row["public_key"]),
+            "encryption_key": _b64(row["encryption_public_key"]) if row["encryption_public_key"] else None,
+            "encryption_signature": _b64(row["encryption_signature"]) if row["encryption_signature"] else None,
+            "fingerprint": fingerprint(row["encryption_public_key"]) if row["encryption_public_key"] else None,
+        })
+    return {"channel_id": str(channel_id), "devices": devices}
 
 
 async def fetch_channel_key(conn, user_id, device_id, channel_id):
@@ -247,11 +297,28 @@ async def fetch_channel_key(conn, user_id, device_id, channel_id):
     if not envelope:
         raise identity.Denied(404)
     devices = (await list_devices(conn, user_id))["devices"]
+    known_ids = {d["id"] for d in devices}
+    sender_id = str(envelope["sender_device_id"])
+    if sender_id not in known_ids:
+        sender_row = await _one(
+            conn, """SELECT id, label, public_key, encryption_public_key, encryption_signature
+                     FROM devices WHERE id = :id AND revoked_at IS NULL""",
+            id=envelope["sender_device_id"],
+        )
+        if sender_row:
+            devices.append({
+                "id": str(sender_row["id"]),
+                "label": sender_row["label"],
+                "authentication_key": _b64(sender_row["public_key"]),
+                "encryption_key": _b64(sender_row["encryption_public_key"]) if sender_row["encryption_public_key"] else None,
+                "encryption_signature": _b64(sender_row["encryption_signature"]) if sender_row["encryption_signature"] else None,
+                "fingerprint": fingerprint(sender_row["encryption_public_key"]) if sender_row["encryption_public_key"] else None,
+            })
     return {
         "channel_id": str(channel_id),
         "key_id": str(key["key_id"]),
         "envelope": _b64(envelope["envelope"]),
-        "sender_device_id": str(envelope["sender_device_id"]),
+        "sender_device_id": sender_id,
         "devices": devices,
         "role": str(role),
     }

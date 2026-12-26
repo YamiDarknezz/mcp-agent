@@ -10,9 +10,15 @@ else:
 
 
 class Inbox:
+    def _open(self):
+        conn = sqlite3.connect(self.path, timeout=10)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
     def __init__(self, origin, device_id, path=None):
         self.path = path or _state_path(origin, device_id)
-        with closing(sqlite3.connect(self.path)) as conn, conn:
+        with closing(self._open()) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS inbox (
                     channel_id TEXT NOT NULL, seq INTEGER NOT NULL, operation_id TEXT NOT NULL,
@@ -27,17 +33,17 @@ class Inbox:
             """)
 
     def cursor(self, channel_id):
-        with closing(sqlite3.connect(self.path)) as conn:
+        with closing(self._open()) as conn:
             row = conn.execute("SELECT seq FROM inbox_cursors WHERE channel_id=?", (channel_id,)).fetchone()
         return row[0] if row else 0
 
     def channel_ids(self):
-        with closing(sqlite3.connect(self.path)) as conn:
+        with closing(self._open()) as conn:
             rows = conn.execute("SELECT channel_id FROM inbox_cursors ORDER BY channel_id").fetchall()
         return [row[0] for row in rows]
 
     def append(self, channel_id, expected, rows):
-        with closing(sqlite3.connect(self.path, timeout=10)) as conn, conn:
+        with closing(self._open()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("SELECT seq FROM inbox_cursors WHERE channel_id=?", (channel_id,)).fetchone()
             if (existing[0] if existing else 0) != expected:
@@ -58,7 +64,7 @@ class Inbox:
             return True
 
     def page(self, channel_id, after=0, limit=10):
-        with closing(sqlite3.connect(self.path)) as conn:
+        with closing(self._open()) as conn:
             rows = conn.execute("""
                 SELECT seq, operation_id, device_id, nonce, ciphertext, created_at FROM inbox
                 WHERE channel_id=? AND seq>? ORDER BY seq LIMIT ?

@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import random
 from collections import defaultdict
 from uuid import UUID
 
@@ -38,16 +39,21 @@ class NotificationHub:
     async def run(self):
         # Notifications are hints; reconnection clients reconcile from PostgreSQL.
         dsn = settings.database_url().set(drivername="postgresql").render_as_string(hide_password=False)
+        delay = 1.0
         while True:
             try:
-                async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as conn:
+                async with await psycopg.AsyncConnection.connect(
+                    dsn, autocommit=True, connect_timeout=5
+                ) as conn:
                     await conn.execute("LISTEN relay_messages")
                     self.ready.set()
+                    delay = 1.0
                     async for notification in conn.notifies():
                         self.notify(notification.payload)
             except (OSError, psycopg.Error):
                 self.ready.clear()
-                await asyncio.sleep(1)
+                await asyncio.sleep(delay + random.uniform(0.0, 0.5))
+                delay = min(30.0, delay * 2)
 
 
 @router.websocket("/v1/live")
@@ -78,12 +84,17 @@ async def live_socket(websocket: WebSocket):
         receive_task = asyncio.create_task(websocket.receive())
         while True:
             try:
-                await asyncio.wait_for(queue.get(), timeout=5)
+                await asyncio.wait_for(queue.get(), timeout=30)
                 hint = True
             except TimeoutError:
                 hint = False
             if receive_task.done():
-                break
+                message = receive_task.result()
+                if message.get("type") == "websocket.disconnect":
+                    break
+                # Ignore keepalive pings from client instead of closing the socket.
+                receive_task = asyncio.create_task(websocket.receive())
+                continue
             async with websocket.app.state.engine.begin() as conn:
                 device = await identity._device(conn, device_id)
                 if str(device["user_id"]) != summary["account_id"]:

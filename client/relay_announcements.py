@@ -48,17 +48,18 @@ def list_announcements(origin: str, after: int = 0, limit: int = 10, via: str | 
     inbox = relay_messages.read_inbox(origin, transport, after, limit)
     seen = {}
     warnings = []
-    for message in inbox["messages"]:
+    messages = inbox["messages"]
+    for message in messages:
         try:
             parsed = announcement_format.decode(message["content"])
         except ValueError:
             parsed = None
         if not parsed:
             continue
+        remote = parsed.get("client_version")
         key = (message["device_id"], parsed["channel_id"])
         current = seen.get(key)
         if current is None or message["seq"] > current["seq"]:
-            remote = parsed.get("client_version")
             seen[key] = {
                 "seq": message["seq"],
                 "operation_id": message["operation_id"],
@@ -72,9 +73,11 @@ def list_announcements(origin: str, after: int = 0, limit: int = 10, via: str | 
             notice = version_warning(remote)
             if notice and notice not in warnings:
                 warnings.append(notice)
+    next_after = messages[-1]["seq"] if messages else after
     return {
         "announcements": sorted(seen.values(), key=lambda item: item["seq"]),
         "cursor": inbox["cursor"],
+        "next_after": next_after,
         "client_version": CLIENT_VERSION,
         "version_warning": warnings[0] if warnings else None,
     }

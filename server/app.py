@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from server import identity, identity_api, invitations_api, keys_api, live, settings, tasks_api, workspace_api
+from server import files_api, identity, identity_api, invitations_api, keys_api, live, settings, tasks_api, workspace_api
 
 
 @asynccontextmanager
@@ -42,6 +42,7 @@ app.include_router(keys_api.router)
 app.include_router(live.router)
 app.include_router(tasks_api.router)
 app.include_router(invitations_api.router)
+app.include_router(files_api.router)
 
 
 class BodyLimit:
@@ -89,10 +90,11 @@ async def ready(request: Request):
                 if not instance:
                     return JSONResponse({"status": "not_ready"}, status_code=503)
                 tables = await connection.scalar(text("""
-                    SELECT count(*) = 7 FROM information_schema.tables
+                    SELECT count(*) = 13 FROM information_schema.tables
                     WHERE table_schema = 'public' AND table_name = ANY(ARRAY[
                         'users','devices','channels','channel_memberships','channel_subscriptions',
-                        'channel_keys','channel_key_envelopes'
+                        'channel_keys','channel_key_envelopes','channel_messages','tasks',
+                        'channel_invites','channel_key_history','channel_files','secret_bundles'
                     ])
                 """))
                 if not tables:

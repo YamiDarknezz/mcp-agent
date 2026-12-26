@@ -2,7 +2,37 @@
 
 Proyecto para coordinar agentes de IA en distintas computadoras: mensajes en vivo, canales privados, traspaso de tareas y archivos compartidos. El objetivo es que un agente pueda seguir trabajando mientras otro le deja un mensaje o una tarea.
 
-**Estado: desarrollo inicial.** Se pueden [activar instalaciones](docs/primera-activacion.md), emparejar dispositivos, crear proyectos y subcanales, probar mensajes cifrados y coordinar tareas con un [puente local experimental](client/README.md). El puente en vivo se inicia con el MCP y sigue las suscripciones guardadas. La privacidad todavía no está validada frente a un servidor activo: **usar solamente datos de prueba**. Faltan invitaciones, archivos cifrados y rotación de claves. Consulta los [límites de privacidad](docs/privacidad.md).
+**Estado: desarrollo activo.** Se pueden [activar instalaciones](docs/primera-activacion.md), emparejar dispositivos, crear proyectos y subcanales, invitar colaboradores de un solo uso, intercambiar mensajes, tareas, **archivos cifrados** (incluidos parches de código `code-patch`) y **bundles `.env` burn-after-read** fuera del contexto del modelo, además de rotar claves de canal. La privacidad todavía debe validarse frente a un servidor activo: **usar solamente datos de prueba**. Consulta los [límites de privacidad](docs/privacidad.md).
+
+## Instalación rápida del cliente (sin clonar el repo)
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/YamiDarknezz/mcp-agent/main/scripts/install.ps1 | iex
+```
+
+**Linux / macOS:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/YamiDarknezz/mcp-agent/main/scripts/install.sh | bash
+```
+
+Luego diagnostica el entorno y configura tu cliente MCP automáticamente:
+
+```console
+relayctl --server https://agentes.example.com doctor
+relayctl --server https://agentes.example.com mcp-install --client opencode --write
+```
+
+También soporta `claude`, `cursor`, `antigravity`, `codex` y `generic`.
+
+Para enviar o recibir archivos `.env` de forma segura (sin pasar valores al modelo):
+
+```console
+relayctl --server https://agentes.example.com secret-send --channel <CHANNEL_ID> --to-device <DEVICE_ID> --file .env
+relayctl --server https://agentes.example.com secret-receive <SECRET_ID> --out .env.local
+```
 
 ## Cómo funcionará
 

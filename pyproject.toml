@@ -22,3 +22,6 @@ relay-mcp = "client.relay_mcp:main"
 
 [tool.setuptools]
 packages = ["client"]
+
+[tool.setuptools.exclude-package-data]
+client = ["test_*.py", "tests/*"]

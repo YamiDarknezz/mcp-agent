@@ -130,3 +130,12 @@ async def rotate(body: RotateRequest, request: Request):
 @router.post("/v1/keys/pending-rotations")
 async def pending(body: Authorized, request: Request):
     return await _run(request, body, _pending)
+
+
+async def _channel_devices(conn, user_id, body):
+    return await keys.list_channel_devices(conn, user_id, body.channel_id)
+
+
+@router.post("/v1/keys/channel-devices")
+async def channel_devices(body: FetchRequest, request: Request):
+    return await _run(request, body, _channel_devices)

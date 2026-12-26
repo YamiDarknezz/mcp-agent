@@ -57,7 +57,7 @@ class SendMessageRequest(Authorized):
 class ReadMessagesRequest(Authorized):
     channel_id: UUID4
     after: int = Field(default=0, ge=0)
-    limit: int = Field(default=10, ge=1, le=10)
+    limit: int = Field(default=10, ge=1, le=50)
 
 
 class SubscriptionRequest(Authorized):
@@ -75,11 +75,11 @@ class WorkspaceBodyLimit:
 
     async def __call__(self, scope, receive, send):
         path = scope["path"] if scope["type"] == "http" else ""
-        if scope["type"] != "http" or scope["method"] != "POST" or not path.startswith(("/v1/workspace/", "/v1/keys/", "/v1/tasks/")):
+        if scope["type"] != "http" or scope["method"] != "POST" or not path.startswith(("/v1/workspace/", "/v1/keys/", "/v1/tasks/", "/v1/invites/")):
             await self.app(scope, receive, send)
             return
         # Channel-key envelopes are intentionally larger than ordinary requests.
-        limit = 524288 if path.startswith("/v1/keys/publish") else 8192
+        limit = 524288 if path.startswith(("/v1/keys/publish", "/v1/keys/rotate")) else 8192
         body = bytearray()
         try:
             async with asyncio.timeout(10 if limit > 8192 else 5):

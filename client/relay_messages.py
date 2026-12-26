@@ -76,33 +76,86 @@ def send(origin: str, channel_id: str, content: str, mentions: list[str] | None 
     return {**result, "status": "sent"}
 
 
+def list_outbox(origin: str, limit: int = 100) -> dict:
+    device = DeviceVault(origin).load()
+    if device is None:
+        raise IdentityError("Esta laptop no está registrada en Relay.")
+    items = Outbox(origin, device.device_id).pending(limit)
+    return {
+        "pending": [
+            {
+                "operation_id": item["operation_id"],
+                "channel_id": item["channel_id"],
+                "expected_seq": item.get("expected_seq"),
+            }
+            for item in items
+        ]
+    }
+
+
+def drop_outbox(origin: str, operation_id: str) -> dict:
+    device = DeviceVault(origin).load()
+    if device is None:
+        raise IdentityError("Esta laptop no está registrada en Relay.")
+    Outbox(origin, device.device_id).remove(operation_id)
+    return {"removed": True, "operation_id": operation_id}
+
+
 def retry_pending(origin: str, limit: int = 100) -> dict:
     device = DeviceVault(origin).load()
     if device is None:
         raise IdentityError("Esta laptop no está registrada en Relay.")
     outbox = Outbox(origin, device.device_id)
     sent = []
+    failed = []
+    blocked_channels: set[str] = set()
+    first_error: str | None = None
     for payload in outbox.pending(limit):
+        channel_id = payload["channel_id"]
+        if channel_id in blocked_channels:
+            continue
         try:
             result = _call(origin, "/v1/workspace/send-message", payload)
         except IdentityError as error:
-            return {"sent": sent, "pending": True, "error": str(error)}
+            if first_error is None:
+                first_error = str(error)
+            if error.status == 409:
+                # Sequence conflict is specific to this draft; do not block other channels.
+                blocked_channels.add(channel_id)
+                failed.append({
+                    "operation_id": payload["operation_id"],
+                    "channel_id": channel_id,
+                    "status": 409,
+                    "error": str(error),
+                })
+                continue
+            return {"sent": sent, "pending": True, "error": str(error), "failed": failed}
         if result.get("operation_id") != payload["operation_id"] or not isinstance(result.get("seq"), int):
-            return {"sent": sent, "pending": True, "error": "Respuesta de Relay inválida."}
+            return {"sent": sent, "pending": True, "error": "Respuesta de Relay inválida.", "failed": failed}
         # On an idempotent retry the server returns the stored seq without
         # validating expected_seq; it must match the ciphertext's binding.
         if result["seq"] != payload.get("expected_seq"):
             outbox.remove(payload["operation_id"])
-            return {
-                "sent": sent, "pending": True,
+            failed.append({
+                "operation_id": payload["operation_id"],
+                "channel_id": channel_id,
+                "status": "seq_mismatch",
                 "error": (
                     f"Relay devolvió seq {result['seq']}; el ciphertext quedó ligado a "
                     f"{payload.get('expected_seq')}. Descarta el borrador."
                 ),
-            }
+            })
+            if first_error is None:
+                first_error = failed[-1]["error"]
+            continue
         outbox.remove(payload["operation_id"])
         sent.append(result)
-    return {"sent": sent, "pending": bool(outbox.pending(1))}
+    response: dict = {"sent": sent, "pending": bool(outbox.pending(1))}
+    if first_error:
+        response["error"] = first_error
+    if failed:
+        response["failed"] = failed
+    return response
 
 
 def read(origin: str, channel_id: str, after: int = 0, limit: int = 10) -> dict:
@@ -169,8 +222,7 @@ def alerts(origin: str, channel_id: str, after: int = 0, limit: int = 10) -> dic
         if mode == "muted" or row["device_id"] == device.device_id:
             continue
         try:
-            raw = relay_keys.decrypt(origin, channel_id, _aad_sequence(row["operation_id"]),
-                                     row["nonce"], row["ciphertext"])
+            raw = _decrypt_item(origin, channel_id, row)
             _, mentions = relay_message_format.decode(raw)
         except (ValueError, UnicodeDecodeError):
             raise IdentityError("No se pudo descifrar un mensaje del buzón.") from None

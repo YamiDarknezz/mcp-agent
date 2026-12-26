@@ -7,6 +7,8 @@ the same transaction.
 """
 
 from datetime import datetime, timedelta, UTC
+import base64
+import binascii
 from hashlib import sha256
 import re
 from secrets import token_urlsafe
@@ -34,6 +36,26 @@ def _digest(code: str) -> bytes:
     return sha256(code.encode("ascii")).digest()
 
 
+def _decode_public_key(value: str) -> bytes:
+    if not isinstance(value, str) or not re.fullmatch(KEY_PATTERN, value):
+        raise Denied(422)
+    try:
+        raw = base64.b64decode(value + "=", altchars=b"-_", validate=True)
+    except (ValueError, binascii.Error):
+        raise Denied(422) from None
+    if len(raw) != 32:
+        raise Denied(422)
+    return raw
+
+
+class AttemptFailed(Denied):
+    """Raised when a redeem attempt should persist attempts++ before rejecting."""
+
+    def __init__(self, invite_id, status: int = 401):
+        super().__init__(status)
+        self.invite_id = invite_id
+
+
 async def _run(conn, query, **params):
     await conn.execute(text(query), params)
 
@@ -45,7 +67,7 @@ async def _one(conn, query, **params):
 async def issue(conn, user_id, channel_id, invited_role, expires_in=None):
     target, actor_role = await workspace._scope(conn, user_id, channel_id)
     kind = policy.ChannelKind(target["kind"])
-    if kind is not policy.ChannelKind.WORK:
+    if kind not in (policy.ChannelKind.WORK, policy.ChannelKind.MAIN, policy.ChannelKind.PROJECT):
         raise Denied(422)
     if invited_role not in INVITABLE_ROLES:
         raise Denied(422)
@@ -77,19 +99,51 @@ async def issue(conn, user_id, channel_id, invited_role, expires_in=None):
         id=invite_id, channel=channel_id, digest=_digest(code), role=invited_role,
         user=user_id, expires=expires, attempts=MAX_ATTEMPTS,
     )
-    return {"code": code, "expires_at": expires, "channel_id": channel_id, "role": invited_role}
+    return {
+        "invite_id": str(invite_id),
+        "code": code,
+        "expires_at": expires,
+        "channel_id": str(channel_id),
+        "role": invited_role,
+    }
 
 
 async def status(conn, user_id, channel_id):
     await workspace._scope(conn, user_id, channel_id)
+    now = datetime.now(UTC)
     row = await _one(
         conn, """SELECT count(*) AS active, max(expires_at) AS last_expires_at
                  FROM channel_invites
                  WHERE channel_id = :channel AND issuer_user_id = :user
                  AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > :now""",
-        channel=channel_id, user=user_id, now=datetime.now(UTC),
+        channel=channel_id, user=user_id, now=now,
     )
-    return {"active": row["active"], "last_expires_at": row["last_expires_at"]}
+    active_rows = (await conn.execute(
+        text("""SELECT id, invited_role, expires_at
+                FROM channel_invites
+                WHERE channel_id = :channel AND issuer_user_id = :user
+                AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > :now
+                ORDER BY expires_at DESC LIMIT 20"""),
+        {"channel": channel_id, "user": user_id, "now": now},
+    )).mappings().all()
+    return {
+        "active": row["active"],
+        "last_expires_at": row["last_expires_at"],
+        "invites": [
+            {"invite_id": str(r["id"]), "role": r["invited_role"], "expires_at": r["expires_at"]}
+            for r in active_rows
+        ],
+    }
+
+
+async def record_failed_attempt(conn, invite_id):
+    await _run(
+        conn,
+        """UPDATE channel_invites
+           SET attempts = attempts + 1
+           WHERE id = :id AND consumed_at IS NULL AND revoked_at IS NULL""",
+        id=invite_id,
+    )
 
 
 async def redeem(conn, code, device_id, public_key, proof, audience):
@@ -99,16 +153,18 @@ async def redeem(conn, code, device_id, public_key, proof, audience):
         raise Denied()
     now = datetime.now(UTC)
     if entry["revoked_at"] or entry["consumed_at"] or entry["expires_at"] <= now:
-        raise Denied()
+        raise Denied(410)
     if entry["attempts"] >= entry["max_attempts"]:
         raise Denied(429)
-    if not isinstance(public_key, str) or not re.fullmatch(KEY_PATTERN, public_key):
-        raise Denied(422)
+    try:
+        raw_key = _decode_public_key(public_key)
+        claims, _ = verify_proof(raw_key, proof, audience, device_id, PROOF_PURPOSE)
+        display_name = _label(claims.get("display_name"), 100)
+        device_label = _label(claims.get("device_label"), 100)
+        declared_email = _label(claims.get("declared_email"), 254, required=False)
+    except Denied as denied:
+        raise AttemptFailed(entry["id"], denied.status) from None
     await _run(conn, "UPDATE channel_invites SET attempts = attempts + 1 WHERE id = :id", id=entry["id"])
-    claims, _ = verify_proof(public_key, proof, audience, device_id, PROOF_PURPOSE)
-    display_name = _label(claims.get("display_name"), 100)
-    device_label = _label(claims.get("device_label"), 100)
-    declared_email = _label(claims.get("declared_email"), 254, required=False)
     user_id = uuid4()
     await _run(
         conn, """INSERT INTO users (id, display_name, declared_email)
@@ -118,7 +174,7 @@ async def redeem(conn, code, device_id, public_key, proof, audience):
     await _run(
         conn, """INSERT INTO devices (id, user_id, public_key, label)
                  VALUES (:id, :user, :key, :label)""",
-        id=device_id, user=user_id, key=public_key, label=device_label,
+        id=device_id, user=user_id, key=raw_key, label=device_label,
     )
     await _run(
         conn, """INSERT INTO channel_memberships (channel_id, user_id, role)
@@ -135,7 +191,7 @@ async def revoke(conn, user_id, invite_id):
     if entry is None:
         raise Denied(404)
     await workspace._scope(conn, user_id, entry["channel_id"])
-    if entry["issuer_user_id"] != user_id:
+    if str(entry["issuer_user_id"]) != str(user_id):
         raise Denied(403)
     await _run(
         conn, "UPDATE channel_invites SET revoked_at = :now WHERE id = :id AND revoked_at IS NULL",

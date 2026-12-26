@@ -15,7 +15,9 @@ EXPECTED = {
     "load_channel_key", "ensure_channel_key", "channel_status", "crypto_selftest",
     "send_message", "read_messages", "retry_messages", "read_inbox", "my_identity", "list_alerts", "invite_status",
     "announce_channel", "list_channel_announcements",
-    "propose_task", "list_tasks", "claim_task", "release_task", "complete_task", "relay_help",
+    "propose_task", "list_tasks", "claim_task", "release_task", "complete_task",
+    "send_file", "list_files", "download_file", "list_pending_secrets", "wait_for_events",
+    "relay_help",
 }
 
 

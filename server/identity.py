@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+import os
 import re
 import secrets
 from uuid import UUID, uuid4
@@ -27,14 +28,17 @@ class Denied(Exception):
 
 
 def new_engine():
+    pool_size = max(4, min(64, int(os.getenv("MCP_DB_POOL_SIZE", "10"))))
+    max_overflow = max(0, min(64, int(os.getenv("MCP_DB_MAX_OVERFLOW", "10"))))
+    pool_timeout = max(3, min(30, int(os.getenv("MCP_DB_POOL_TIMEOUT", "5"))))
     return create_async_engine(
         settings.database_url(),
         connect_args={"connect_timeout": 3, "options": "-c statement_timeout=5000 -c lock_timeout=3000"},
         hide_parameters=True,
         pool_pre_ping=True,
-        pool_size=4,
-        max_overflow=0,
-        pool_timeout=3,
+        pool_size=pool_size,
+        max_overflow=max_overflow,
+        pool_timeout=pool_timeout,
     )
 
 

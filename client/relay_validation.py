@@ -11,17 +11,21 @@ def _error(tool: str, problems: list[str]) -> dict[str, Any] | None:
     return {"error": f"{tool}: " + "; ".join(problems)} if problems else None
 
 
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def page_error(tool: str, after: int, limit: int, max_limit: int = 10) -> dict[str, Any] | None:
     problems = []
-    if not isinstance(after, int) or after < 0:
+    if not _is_int(after) or after < 0:
         problems.append(f"after debe ser >= 0 (recibido {after!r}); usa after=0 para empezar")
-    if not isinstance(limit, int) or not 1 <= limit <= max_limit:
+    if not _is_int(limit) or not 1 <= limit <= max_limit:
         problems.append(f"limit debe estar entre 1 y {max_limit} (recibido {limit!r}); usa limit={max_limit}")
     return _error(tool, problems)
 
 
 def limit_error(tool: str, limit: int, max_limit: int = 100) -> dict[str, Any] | None:
-    if not isinstance(limit, int) or not 1 <= limit <= max_limit:
+    if not _is_int(limit) or not 1 <= limit <= max_limit:
         return _error(tool, [f"limit debe estar entre 1 y {max_limit} (recibido {limit!r}); usa limit={max_limit}"])
     return None
 

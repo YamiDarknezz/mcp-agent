@@ -99,6 +99,7 @@ async def revoke(body: RevokeRequest, request: Request):
 
 @router.post("/v1/invites/redeem")
 async def redeem(body: RedeemRequest, request: Request):
+    failed_attempt: invitations.AttemptFailed | None = None
     try:
         async with asyncio.timeout(8):
             async with request.app.state.engine.begin() as conn:
@@ -106,6 +107,8 @@ async def redeem(body: RedeemRequest, request: Request):
                     conn, body.code, body.device_id, body.public_key,
                     body.proof, request.app.state.public_url,
                 )
+    except invitations.AttemptFailed as attempt_failed:
+        failed_attempt = attempt_failed
     except identity.Denied as denied:
         return error(denied.status)
     except (ValueError, TypeError):
@@ -114,4 +117,13 @@ async def redeem(body: RedeemRequest, request: Request):
         return error(409)
     except (OSError, SQLAlchemyError, TimeoutError):
         return error(503)
+    if failed_attempt is not None:
+        # Persist the failed attempt in its own committed transaction so brute-force limits stick.
+        try:
+            async with asyncio.timeout(3):
+                async with request.app.state.engine.begin() as conn:
+                    await invitations.record_failed_attempt(conn, failed_attempt.invite_id)
+        except (OSError, SQLAlchemyError, TimeoutError):
+            pass
+        return error(failed_attempt.status)
     return JSONResponse(jsonable_encoder(result), headers=_HEADERS)

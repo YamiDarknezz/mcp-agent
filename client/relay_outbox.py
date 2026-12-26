@@ -42,7 +42,10 @@ class Outbox:
                 conn.execute("ALTER TABLE pending ADD COLUMN expected_seq INTEGER")
 
     def _open(self):
-        return sqlite3.connect(self.path, timeout=10)
+        conn = sqlite3.connect(self.path, timeout=10)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
 
     def add(self, payload: dict):
         with closing(self._open()) as conn, conn:

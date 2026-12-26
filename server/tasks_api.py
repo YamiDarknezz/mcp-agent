@@ -117,3 +117,13 @@ async def release(body: TaskDeviceRequest, request: Request):
 @router.post("/v1/tasks/complete")
 async def complete(body: CompleteRequest, request: Request):
     return await _run(request, body, _complete)
+
+
+@router.post("/v1/tasks/renew")
+async def renew(body: CompleteRequest, request: Request):
+    return await _run(request, body, tasks.renew)
+
+
+@router.post("/v1/tasks/cancel")
+async def cancel(body: TaskDeviceRequest, request: Request):
+    return await _run(request, body, tasks.cancel)

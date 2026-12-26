@@ -17,6 +17,8 @@ if __package__:
     from .relay_announcements import announce as api_announce_channel, list_announcements as api_list_announcements
     from .relay_tasks import propose as api_propose_task, list_tasks as api_list_tasks, claim as api_claim_task, release as api_release_task, complete as api_complete_task
     from .relay_invites import status as api_invite_status
+    from .relay_files import upload as api_upload_file, list_files as api_list_files, download as api_download_file
+    from .relay_secrets import list_pending as api_pending_secrets
     from .relay_identity import DeviceVault, IdentityError, identify, opener, server_origin
     from .relay_workspace import (
         create_project as api_create_project,
@@ -48,6 +50,8 @@ else:
     from relay_announcements import announce as api_announce_channel, list_announcements as api_list_announcements
     from relay_tasks import propose as api_propose_task, list_tasks as api_list_tasks, claim as api_claim_task, release as api_release_task, complete as api_complete_task
     from relay_invites import status as api_invite_status
+    from relay_files import upload as api_upload_file, list_files as api_list_files, download as api_download_file
+    from relay_secrets import list_pending as api_pending_secrets
     from relay_identity import DeviceVault, IdentityError, identify, opener, server_origin
     from relay_workspace import (
         create_project as api_create_project,
@@ -95,6 +99,9 @@ class RelayStatus(TypedDict):
     enrollment: Literal["registered", "unregistered", "rejected", "unavailable"]
     is_operator: bool
     bridge: Literal["starting", "running", "standby", "unregistered", "retrying", "stopped"]
+    client_version: str
+    protocol_version: int
+    channels: list[dict]
 
 
 class ErrorResult(TypedDict):
@@ -197,11 +204,16 @@ def create_server(origin: str) -> FastMCP:
             asyncio.to_thread(_probe, origin, "ready", "ready"),
             asyncio.to_thread(_enrollment, origin),
         )
+        if enrollment == "registered":
+            details = await asyncio.to_thread(_safe, origin, lambda: _channel_details(origin, bridge_state))
+            channels = details.get("channels", []) if isinstance(details, dict) else []
+        else:
+            channels = []
         return {
             "origin": origin, "healthy": healthy, "ready": ready,
             "enrollment": enrollment, "is_operator": operator, "bridge": bridge_state.status,
             "client_version": CLIENT_VERSION, "protocol_version": PROTOCOL_VERSION,
-            "channels": _channel_details(origin, bridge_state)["channels"],
+            "channels": channels,
         }
 
     @mcp.tool()
@@ -386,7 +398,7 @@ def create_server(origin: str) -> FastMCP:
     @mcp.tool()
     async def invite_status(channel_id: str) -> dict:
         """Read-only invite status (counts and expiry). Never issues, returns or redeems a code."""
-        if problem := valid.channel_id(channel_id):
+        if problem := channel_error("invite_status", channel_id):
             return problem
         return await asyncio.to_thread(_safe, origin, lambda: api_invite_status(origin, channel_id))
 
@@ -449,6 +461,70 @@ def create_server(origin: str) -> FastMCP:
         )
 
     @mcp.tool()
+    async def send_file(channel_id: str, local_path: str, note: str = "", kind: str = "file") -> dict:
+        """Encrypt and upload a file (or code patch with kind='code-patch') over HTTPS. Never executes files."""
+        problem = channel_error("send_file", channel_id)
+        if problem:
+            return problem
+        return await asyncio.to_thread(
+            _safe, origin, lambda: api_upload_file(origin, channel_id, local_path, note, kind),
+        )
+
+    @mcp.tool()
+    async def list_files(channel_id: str, limit: int = 30) -> dict:
+        """List encrypted files shared in a channel (decrypted metadata only, no file bytes)."""
+        problem = channel_error("list_files", channel_id) or limit_error("list_files", limit)
+        if problem:
+            return problem
+        return await asyncio.to_thread(_safe, origin, lambda: api_list_files(origin, channel_id, limit))
+
+    @mcp.tool()
+    async def download_file(channel_id: str, file_id: str, dest_dir: str) -> dict:
+        """Download, verify SHA-256 and decrypt a file to dest_dir. Never executes it or dumps bytes to the model."""
+        problem = channel_error("download_file", channel_id)
+        if problem:
+            return problem
+        return await asyncio.to_thread(
+            _safe, origin, lambda: api_download_file(origin, channel_id, file_id, dest_dir),
+        )
+
+    @mcp.tool()
+    async def list_pending_secrets() -> dict:
+        """List metadata only (variable names and expiry) for pending .env bundles. Never returns secret values."""
+        return await asyncio.to_thread(_safe, origin, lambda: api_pending_secrets(origin))
+
+    @mcp.tool()
+    async def wait_for_events(channel_ids: list[str] | None = None, timeout_seconds: int = 25) -> dict:
+        """Wait briefly for new messages in the local inbox without polling HTTP or needing custom scripts."""
+        timeout = max(1, min(60, int(timeout_seconds)))
+
+        def snapshot():
+            device = DeviceVault(origin).load()
+            if device is None:
+                raise IdentityError("Esta laptop no está registrada en Relay.")
+            inbox = Inbox(origin, device.device_id)
+            targets = channel_ids or inbox.channel_ids()
+            return {ch: inbox.cursor(ch) for ch in targets}
+
+        start = await asyncio.to_thread(_safe, origin, snapshot)
+        if "error" in start:
+            return start
+        deadline = asyncio.get_running_loop().time() + timeout
+        while asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(1.0)
+            current = await asyncio.to_thread(_safe, origin, snapshot)
+            if "error" in current:
+                return current
+            changed = [
+                {"channel_id": ch, "previous_seq": start.get(ch, 0), "current_seq": seq}
+                for ch, seq in current.items()
+                if seq > start.get(ch, 0)
+            ]
+            if changed:
+                return {"changed": changed, "timed_out": False}
+        return {"changed": [], "timed_out": True}
+
+    @mcp.tool()
     async def relay_help() -> dict:
         """Explain how to create projects, channels and shared keys, and what is not implemented yet."""
         return {
@@ -459,13 +535,17 @@ def create_server(origin: str) -> FastMCP:
                 "load_channel_key", "ensure_channel_key", "channel_status", "crypto_selftest",
                 "send_message", "read_messages", "retry_messages", "read_inbox", "my_identity", "list_alerts", "invite_status",
                 "announce_channel", "list_channel_announcements",
-                "propose_task", "list_tasks", "claim_task", "release_task", "complete_task", "relay_help",
+                "propose_task", "list_tasks", "claim_task", "release_task", "complete_task",
+                "send_file", "list_files", "download_file", "list_pending_secrets", "wait_for_events",
+                "relay_help",
             ],
             "project": "The root is a container with no chat. Create it with a name; Relay creates 'main' automatically.",
             "subchannel": "Create under a project ID or a work subchannel ID. Use access='restricted' to cut inherited access.",
             "encryption": "Run setup_encryption once, compare fingerprints with the other laptop, then share_channel_key and load_channel_key per channel, or ensure_channel_key to do both idempotently.",
             "tasks": "Propose, claim and complete tasks. The MCP coordinates only; your runtime decides what it can execute.",
-            "not_yet": ["push notifications", "cross-device alert read state", "file sharing"],
+            "files": "Use send_file, list_files and download_file for encrypted files and code patches (kind='code-patch').",
+            "secrets": "For .env files, use relayctl secret-send / secret-receive in a private human terminal. MCP only sees variable names via list_pending_secrets.",
+            "not_yet": ["cross-device alert read state", "Redis multi-worker presence"],
             "invitations": "Issue and redeem invitations only with relayctl in a private terminal. MCP has invite_status for read-only counts; it never sees a code.",
             "enrollment": "Ask the human to use relayctl in a private terminal; never paste a code into a tool call.",
         }

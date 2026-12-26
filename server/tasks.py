@@ -24,9 +24,13 @@ async def propose(conn, user_id, body):
     if len(nonce) != 12 or not 16 <= len(ciphertext) <= 4112:
         raise identity.Denied(422)
     existing = await keys._one(conn, """
-        SELECT id FROM tasks WHERE device_id=:device AND operation_id=:operation
+        SELECT id, channel_id, nonce, ciphertext
+        FROM tasks WHERE device_id=:device AND operation_id=:operation
     """, device=body.device_id, operation=body.operation_id)
     if existing:
+        if (existing["id"] != body.task_id or existing["channel_id"] != body.channel_id
+                or existing["nonce"] != nonce or existing["ciphertext"] != ciphertext):
+            raise identity.Denied(409)
         return {"task_id": str(existing["id"]), "operation_id": str(body.operation_id)}
     row = await keys._one(conn, """
         INSERT INTO tasks (id, channel_id, operation_id, device_id, nonce, ciphertext, status)
@@ -70,19 +74,62 @@ async def claim(conn, user_id, body):
         raise identity.Denied(404)
     now = datetime.now(UTC)
     lease = now + timedelta(seconds=LEASE_SECONDS)
-    # One statement reserves the task; a second claimant sees status='claimed'.
+    # One statement reserves the task (or reclaims an expired lease); a second claimant loses.
     row = await keys._one(conn, """
         UPDATE tasks SET status='claimed', claimed_by=:device, lease_until=:lease,
             generation=generation+1
-        WHERE id=:task AND channel_id=:channel AND status='open'
+        WHERE id=:task AND channel_id=:channel
+          AND (status='open' OR (status='claimed' AND lease_until <= :now))
         RETURNING generation
-    """, task=body.task_id, channel=body.channel_id, device=body.device_id, lease=lease)
+    """, task=body.task_id, channel=body.channel_id, device=body.device_id, lease=lease, now=now)
     if row is None:
         raise identity.Denied(409)
     await conn.execute(text("SELECT pg_notify('relay_messages', :channel)"),
                        {"channel": str(body.channel_id)})
     return {"task_id": str(body.task_id), "generation": row["generation"],
             "lease_until": lease}
+
+
+async def renew(conn, user_id, body):
+    await _access(conn, user_id, body.channel_id, policy.Permission.CLAIM_TASK)
+    now = datetime.now(UTC)
+    lease = now + timedelta(seconds=LEASE_SECONDS)
+    row = await keys._one(conn, """
+        UPDATE tasks SET lease_until=:lease
+        WHERE id=:task AND channel_id=:channel AND status='claimed'
+          AND claimed_by=:device AND generation=:generation AND lease_until > :now
+        RETURNING generation
+    """, task=body.task_id, channel=body.channel_id, device=body.device_id,
+        generation=body.generation, lease=lease, now=now)
+    if row is None:
+        raise identity.Denied(409)
+    return {"task_id": str(body.task_id), "generation": row["generation"], "lease_until": lease}
+
+
+async def cancel(conn, user_id, body):
+    role = await _access(conn, user_id, body.channel_id, policy.Permission.PROPOSE_TASK)
+    now = datetime.now(UTC)
+    if role in (policy.Role.OWNER, policy.Role.ADMIN):
+        row = await keys._one(conn, """
+            UPDATE tasks SET status='cancelled', claimed_by=NULL, lease_until=NULL,
+                generation=generation+1
+            WHERE id=:task AND channel_id=:channel AND status IN ('open', 'claimed')
+            RETURNING generation
+        """, task=body.task_id, channel=body.channel_id)
+    else:
+        row = await keys._one(conn, """
+            UPDATE tasks SET status='cancelled', claimed_by=NULL, lease_until=NULL,
+                generation=generation+1
+            WHERE id=:task AND channel_id=:channel
+              AND ((status='open' AND device_id=:device)
+                   OR (status='claimed' AND claimed_by=:device AND lease_until > :now))
+            RETURNING generation
+        """, task=body.task_id, channel=body.channel_id, device=body.device_id, now=now)
+    if row is None:
+        raise identity.Denied(409)
+    await conn.execute(text("SELECT pg_notify('relay_messages', :channel)"),
+                       {"channel": str(body.channel_id)})
+    return {"task_id": str(body.task_id), "generation": row["generation"]}
 
 
 async def release(conn, user_id, body):
@@ -101,14 +148,15 @@ async def release(conn, user_id, body):
 
 async def complete(conn, user_id, body):
     await _access(conn, user_id, body.channel_id, policy.Permission.CLAIM_TASK)
-    # A stale generation must never complete a task that was reclaimed.
+    # A stale generation or expired lease must never complete a task.
+    now = datetime.now(UTC)
     row = await keys._one(conn, """
         UPDATE tasks SET status='done', claimed_by=NULL, lease_until=NULL, generation=generation+1
         WHERE id=:task AND channel_id=:channel AND status='claimed'
-          AND claimed_by=:device AND generation=:generation
+          AND claimed_by=:device AND generation=:generation AND lease_until > :now
         RETURNING generation
     """, task=body.task_id, channel=body.channel_id, device=body.device_id,
-        generation=body.generation)
+        generation=body.generation, now=now)
     if row is None:
         raise identity.Denied(409)
     await conn.execute(text("SELECT pg_notify('relay_messages', :channel)"),

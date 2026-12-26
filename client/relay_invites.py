@@ -45,6 +45,13 @@ def status(origin, channel_id):
     return result
 
 
+def revoke(origin, invite_id):
+    """Revoke an unused invitation by ID from a private terminal."""
+    if not isinstance(invite_id, str) or not invite_id.strip():
+        raise IdentityError("Indica el ID de la invitación a revocar.")
+    return _proof(origin, "/v1/invites/revoke", {"invite_id": invite_id.strip()})
+
+
 def redeem(origin, code, name, label, email=None):
     """Redeem an invite for a NEW device/account. The code is never echoed or logged."""
     if not isinstance(code, str) or not CODE_PATTERN.fullmatch(code):
