@@ -158,18 +158,33 @@ def retry_pending(origin: str, limit: int = 100) -> dict:
     return response
 
 
+def _mark_undecryptable(item: dict) -> None:
+    item["content"] = None
+    item["mentions"] = []
+    item["undecryptable"] = True
+    item.pop("nonce", None)
+    item.pop("ciphertext", None)
+
+
 def read(origin: str, channel_id: str, after: int = 0, limit: int = 10) -> dict:
     result = _call(origin, "/v1/workspace/read-messages", {
         "channel_id": channel_id, "after": after, "limit": limit,
     })
+    undecryptable = 0
     for item in result["messages"]:
         try:
             raw = _decrypt_item(origin, channel_id, item)
             item["content"], item["mentions"] = relay_message_format.decode(raw)
             item.pop("nonce", None)
             item.pop("ciphertext", None)
-        except (ValueError, UnicodeDecodeError):
-            raise IdentityError("No se pudo descifrar un mensaje del canal.") from None
+        except (ValueError, UnicodeDecodeError, IdentityError):
+            _mark_undecryptable(item)
+            undecryptable += 1
+    if undecryptable:
+        result["warning"] = (
+            f"{undecryptable} mensaje(s) no se pudieron descifrar con la clave local actual "
+            "(posible clave antigua o rotación)."
+        )
     return result
 
 
@@ -179,15 +194,23 @@ def read_inbox(origin: str, channel_id: str, after: int = 0, limit: int = 10) ->
         raise IdentityError("Esta laptop no está registrada en Relay.")
     inbox = Inbox(origin, device.device_id)
     items = inbox.page(channel_id, after, limit)
+    undecryptable = 0
     for item in items:
         try:
             raw = _decrypt_item(origin, channel_id, item)
             item["content"], item["mentions"] = relay_message_format.decode(raw)
             item.pop("nonce", None)
             item.pop("ciphertext", None)
-        except (ValueError, UnicodeDecodeError):
-            raise IdentityError("No se pudo descifrar un mensaje del buzón.") from None
-    return {"messages": items, "cursor": inbox.cursor(channel_id)}
+        except (ValueError, UnicodeDecodeError, IdentityError):
+            _mark_undecryptable(item)
+            undecryptable += 1
+    response = {"messages": items, "cursor": inbox.cursor(channel_id)}
+    if undecryptable:
+        response["warning"] = (
+            f"{undecryptable} mensaje(s) del buzón no se pudieron descifrar con la clave local actual "
+            "(posible clave antigua o rotación)."
+        )
+    return response
 
 
 def alerts(origin: str, channel_id: str, after: int = 0, limit: int = 10) -> dict:
@@ -218,17 +241,25 @@ def alerts(origin: str, channel_id: str, after: int = 0, limit: int = 10) -> dic
     inbox = Inbox(origin, device.device_id)
     rows = inbox.page(channel_id, after, limit)
     notices = []
+    skipped = 0
     for row in rows:
         if mode == "muted" or row["device_id"] == device.device_id:
             continue
         try:
             raw = _decrypt_item(origin, channel_id, row)
             _, mentions = relay_message_format.decode(raw)
-        except (ValueError, UnicodeDecodeError):
-            raise IdentityError("No se pudo descifrar un mensaje del buzón.") from None
+        except (ValueError, UnicodeDecodeError, IdentityError):
+            skipped += 1
+            continue
         if mode == "all" or account_id in mentions:
             notices.append({
                 "channel_id": channel_id, "seq": row["seq"], "device_id": row["device_id"],
                 "operation_id": row["operation_id"], "reason": "mention" if account_id in mentions else "message",
             })
-    return {"mode": mode, "alerts": notices, "next_after": rows[-1]["seq"] if rows else after}
+    response = {"mode": mode, "alerts": notices, "next_after": rows[-1]["seq"] if rows else after}
+    if skipped:
+        response["skipped_undecryptable"] = skipped
+        response["warning"] = (
+            f"Se omitieron {skipped} mensaje(s) que no se pudieron descifrar con la clave local actual."
+        )
+    return response
