@@ -31,12 +31,18 @@ irm {_ps(INSTALLER_PS)} | iex
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if ($userPath) {{ $env:Path = "$env:Path;$userPath" }}
-$relayctl = (Get-Command relayctl -ErrorAction SilentlyContinue).Source
+$candidates = @(
+    (Join-Path $env:LOCALAPPDATA 'Relay\\venv\\Scripts\\relayctl.exe'),
+    (Join-Path $env:USERPROFILE '.local\\bin\\relayctl.exe')
+)
+$relayctl = $candidates | Where-Object {{ Test-Path $_ }} | Select-Object -First 1
 if (-not $relayctl) {{
-    $candidate = Join-Path $env:LOCALAPPDATA 'Relay\\venv\\Scripts\\relayctl.exe'
-    if (Test-Path $candidate) {{ $relayctl = $candidate }}
+    $app = Get-Command relayctl -CommandType Application -ErrorAction SilentlyContinue
+    if ($app) {{ $relayctl = $app.Source }}
 }}
-if (-not $relayctl) {{ throw 'No se encontro relayctl; ejecuta scripts/install.ps1 manualmente.' }}
+if (-not $relayctl -or -not (Test-Path $relayctl)) {{
+    throw 'No se encontro relayctl.exe; ejecuta scripts/install.ps1 manualmente.'
+}}
 
 $client = 'opencode'
 if (Test-Path (Join-Path $env:USERPROFILE '.cursor\\mcp.json')) {{ $client = 'cursor' }}

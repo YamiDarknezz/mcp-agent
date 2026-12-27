@@ -33,6 +33,8 @@ class OnboardingTests(unittest.TestCase):
             self.assertIn("invite-redeem", script)
         self.assertIn(onboarding.INSTALLER_PS, ps)
         self.assertIn(onboarding.INSTALLER_SH, sh)
+        self.assertIn("-CommandType Application", ps)
+        self.assertIn("Relay\\venv\\Scripts\\relayctl.exe", ps)
 
     def test_origin_is_escaped_in_generated_content(self):
         hostile = "https://example.test/x'y\"><script>"
