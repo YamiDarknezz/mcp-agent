@@ -12,7 +12,7 @@ EXPECTED = {
     "status", "version", "create_project", "list_projects", "list_channels", "directory",
     "create_subchannel", "set_subscription", "list_subscriptions",
     "setup_encryption", "encryption_status", "share_channel_key",
-    "load_channel_key", "ensure_channel_key", "channel_status", "crypto_selftest",
+    "load_channel_key", "rotate_channel_key", "ensure_channel_key", "channel_status", "crypto_selftest",
     "send_message", "read_messages", "retry_messages", "read_inbox", "my_identity", "list_alerts", "invite_status",
     "announce_channel", "list_channel_announcements",
     "propose_task", "list_tasks", "claim_task", "release_task", "complete_task",

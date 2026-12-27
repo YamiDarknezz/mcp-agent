@@ -6,6 +6,7 @@ are kept in the OS credential vault, one per channel and server origin.
 
 import hashlib
 import hmac
+import json
 from typing import Any
 from uuid import uuid4
 
@@ -36,6 +37,33 @@ class ChannelKeyStore:
             return self.backend.get_password(self.service, f"{channel_id}:active")
         except Exception:
             return None
+
+    def retired_keys(self, channel_id: str) -> list[dict[str, Any]]:
+        try:
+            raw = self.backend.get_password(self.service, f"{channel_id}:retired")
+        except Exception:
+            return []
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return []
+        return [entry for entry in data if isinstance(entry, dict) and entry.get("key_id")]
+
+    def retire(self, channel_id: str, old_key_id: str, retired_at_seq: int) -> None:
+        entries = self.retired_keys(channel_id)
+        if any(e["key_id"] == old_key_id for e in entries):
+            return
+        entries.append({
+            "key_id": old_key_id,
+            "retired_at_seq": max(0, int(retired_at_seq)),
+            "read_only": True,
+        })
+        self.backend.set_password(self.service, f"{channel_id}:retired", json.dumps(entries))
+
+    def is_read_only(self, channel_id: str, key_id: str) -> bool:
+        return any(e["key_id"] == key_id and e.get("read_only", True) for e in self.retired_keys(channel_id))
 
     def load(self, channel_id: str, key_id: str | None = None) -> bytes | None:
         entry = f"{channel_id}:{key_id}" if key_id else channel_id
@@ -174,22 +202,38 @@ def pending_rotations(origin: str) -> dict[str, Any]:
 
 
 def rotate(
-    origin: str, channel_id: str, replaces_key_id: str | None = None, recipients: list[str] | None = None
+    origin: str,
+    channel_id: str,
+    replaces_key_id: str | None = None,
+    recipients: list[str] | None = None,
+    retired_at_seq: int = 0,
 ) -> dict[str, Any]:
-    """Generate and publish a new channel key, replacing the active one."""
+    """Generate and publish a new channel key, retiring the previous one as read-only."""
     key = DeviceVault(origin).load()
     if key is None:
         raise IdentityError("Esta laptop no está registrada en Relay.")
     store = ChannelKeyStore(origin)
-    old_key_id = replaces_key_id or store.active_key_id(channel_id)
+    active = store.active_key_id(channel_id)
+    if replaces_key_id and active and active != replaces_key_id and store.is_read_only(channel_id, replaces_key_id):
+        # Idempotent retry: this rotation was already performed and retired locally.
+        return {
+            "status": "already_rotated",
+            "channel_id": channel_id,
+            "key_id": active,
+            "replaced_key_id": replaces_key_id,
+        }
+    old_key_id = replaces_key_id or active
     if not old_key_id:
         fetched = request_json(origin, "/v1/keys/fetch", _signed(origin, key, {"channel_id": channel_id}))
         old_key_id = fetched["key_id"]
-    devices = list_channel_devices(origin, channel_id)["devices"]
-    targets = recipients if recipients is not None else [d["id"] for d in devices if d.get("encryption_key")]
-    selected = [d for d in devices if d["id"] in targets and d.get("encryption_key")]
+    devices = [
+        d for d in list_channel_devices(origin, channel_id)["devices"]
+        if d.get("encryption_key") and not d.get("revoked_at") and not d.get("revoked")
+    ]
+    targets = recipients if recipients is not None else [d["id"] for d in devices]
+    selected = [d for d in devices if d["id"] in targets]
     if not selected or set(targets) != {d["id"] for d in selected}:
-        raise IdentityError("Hay destinatarios inexistentes o sin clave de cifrado publicada.")
+        raise IdentityError("Hay destinatarios inexistentes, revocados o sin clave de cifrado publicada.")
     new_key = crypto.new_channel_key()
     new_key_id = str(uuid4())
     envelopes = {}
@@ -211,8 +255,13 @@ def rotate(
             "envelopes": envelopes,
         }),
     )
+    if store.load(channel_id, old_key_id) is not None or store.load(channel_id) is not None:
+        store.retire(channel_id, old_key_id, retired_at_seq)
     store.save(channel_id, new_key, new_key_id)
-    return {**result, "recipients": sorted(envelopes)}
+    return {**result, "status": "rotated", "recipients": sorted(envelopes)}
+
+
+rotate_channel_key = rotate
 
 
 def _verified_public(device: dict[str, Any], origin: str) -> bytes:
@@ -330,16 +379,53 @@ def ensure(origin: str, channel_id: str) -> dict[str, Any]:
     }
 
 
-def encrypt(origin: str, channel_id: str, seq: int, plaintext: bytes) -> dict[str, str]:
-    key = ChannelKeyStore(origin).load(channel_id)
+def encrypt(
+    origin: str, channel_id: str, seq: int, plaintext: bytes, key_id: str | None = None
+) -> dict[str, str]:
+    store = ChannelKeyStore(origin)
+    if key_id and store.is_read_only(channel_id, key_id):
+        raise IdentityError("La clave retirada es de solo lectura y no puede cifrar mensajes nuevos.")
+    active = store.active_key_id(channel_id)
+    if key_id and active and key_id != active:
+        raise IdentityError("Solo la clave vigente del canal puede cifrar mensajes nuevos.")
+    key = store.load(channel_id)
     if key is None:
         raise IdentityError("Esta laptop no tiene la clave de este canal.")
     nonce, ciphertext = crypto.encrypt_message(key, channel_id, seq, plaintext)
     return {"nonce": nonce, "ciphertext": ciphertext}
 
 
-def decrypt(origin: str, channel_id: str, seq: int, nonce: str, ciphertext: str) -> bytes:
-    key = ChannelKeyStore(origin).load(channel_id)
-    if key is None:
+def decrypt(
+    origin: str, channel_id: str, seq: int, nonce: str, ciphertext: str, key_id: str | None = None
+) -> bytes:
+    store = ChannelKeyStore(origin)
+    if key_id:
+        if store.is_read_only(channel_id, key_id):
+            entry = next(e for e in store.retired_keys(channel_id) if e["key_id"] == key_id)
+            if seq > entry.get("retired_at_seq", 0):
+                raise IdentityError("Una clave retirada no puede descifrar mensajes posteriores al retiro.")
+        old_key = store.load(channel_id, key_id)
+        if old_key is None:
+            raise IdentityError("Esta laptop no tiene la clave solicitada para este canal.")
+        return crypto.decrypt_message(old_key, channel_id, seq, nonce, ciphertext)
+
+    active_key = store.load(channel_id)
+    if active_key is None:
         raise IdentityError("Esta laptop no tiene la clave de este canal.")
-    return crypto.decrypt_message(key, channel_id, seq, nonce, ciphertext)
+    try:
+        return crypto.decrypt_message(active_key, channel_id, seq, nonce, ciphertext)
+    except ValueError:
+        last_error: Exception | None = None
+        for entry in reversed(store.retired_keys(channel_id)):
+            if seq > entry.get("retired_at_seq", 0):
+                continue
+            retired_key = store.load(channel_id, entry["key_id"])
+            if retired_key is None:
+                continue
+            try:
+                return crypto.decrypt_message(retired_key, channel_id, seq, nonce, ciphertext)
+            except ValueError as err:
+                last_error = err
+        if last_error is not None:
+            raise last_error
+        raise

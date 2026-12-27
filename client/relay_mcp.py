@@ -38,6 +38,7 @@ if __package__:
         list_devices as api_list_devices,
         public_device_fingerprint,
         load as api_load_key,
+        rotate_channel_key as api_rotate_channel_key,
         setup as api_setup_encryption,
         share as api_share_key,
     )
@@ -71,6 +72,7 @@ else:
         list_devices as api_list_devices,
         public_device_fingerprint,
         load as api_load_key,
+        rotate_channel_key as api_rotate_channel_key,
         setup as api_setup_encryption,
         share as api_share_key,
     )
@@ -322,6 +324,20 @@ def create_server(origin: str) -> FastMCP:
     async def load_channel_key(channel_id: str) -> dict:
         """Verify the pinned sender and signed envelope before loading a channel key."""
         return await asyncio.to_thread(_safe, origin, lambda: api_load_key(origin, channel_id))
+
+    @mcp.tool()
+    async def rotate_channel_key(channel_id: str, replaces_key_id: str | None = None) -> dict:
+        """Rotate a channel key for remaining verified devices and keep the retired key read-only."""
+        problem = channel_error("rotate_channel_key", channel_id)
+        if problem:
+            return problem
+        def action():
+            device = DeviceVault(origin).load()
+            retired_at_seq = Inbox(origin, device.device_id).cursor(channel_id) if device else 0
+            return api_rotate_channel_key(
+                origin, channel_id, replaces_key_id=replaces_key_id, retired_at_seq=retired_at_seq,
+            )
+        return await asyncio.to_thread(_safe, origin, action)
 
     @mcp.tool()
     async def ensure_channel_key(channel_id: str) -> dict:
