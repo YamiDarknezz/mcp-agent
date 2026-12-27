@@ -45,7 +45,7 @@ def _decrypt_blob(key: bytes, aad: bytes, nonce_b64: str, ciphertext_b64: str) -
 
 
 def _safe_filename(name: str) -> str:
-    base = Path(name).name.strip()
+    base = Path(name.replace("\\", "/")).name.strip()
     if not base or base in {".", ".."}:
         return "relay-file.bin"
     return base[:180]
