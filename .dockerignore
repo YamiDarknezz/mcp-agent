@@ -7,4 +7,7 @@
 !alembic.ini
 !client/
 !client/relay_crypto.py
+!scripts/
+!scripts/install.ps1
+!scripts/install.sh
 **/__pycache__/
