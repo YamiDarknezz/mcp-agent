@@ -84,7 +84,7 @@ async def live_socket(websocket: WebSocket):
         receive_task = asyncio.create_task(websocket.receive())
         while True:
             try:
-                await asyncio.wait_for(queue.get(), timeout=30)
+                await asyncio.wait_for(queue.get(), timeout=5)
                 hint = True
             except TimeoutError:
                 hint = False

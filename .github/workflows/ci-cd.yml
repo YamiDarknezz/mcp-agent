@@ -36,8 +36,12 @@ jobs:
           bash -n scripts/ssh-receiver.sh
           bash scripts/test-ssh-receiver.sh
       - name: Build, migrate, and verify the local stack
+        env:
+          MCP_FILES_HOST_DIR: ${{ runner.temp }}/relay-files
         run: |
           set -euo pipefail
+          mkdir -p "$MCP_FILES_HOST_DIR"
+          chmod 777 "$MCP_FILES_HOST_DIR"
           compose=(docker compose -p mcp-agent-ci -f compose.yaml -f compose.dev.yaml -f compose.redis.dev.yaml)
           "${compose[@]}" up -d --wait --wait-timeout 60 db redis
           chmod -R go-rwx server alembic.ini
