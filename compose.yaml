@@ -12,6 +12,14 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    environment:
+      MCP_FILES_DIR: /var/lib/relay-files
+    volumes:
+      - type: bind
+        source: ${MCP_FILES_HOST_DIR:?configura MCP_FILES_HOST_DIR}
+        target: /var/lib/relay-files
+        bind:
+          create_host_path: false
     healthcheck:
       test:
         - CMD
