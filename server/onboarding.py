@@ -1,20 +1,21 @@
 """Public onboarding page and one-command installers served by the Relay API.
 
-This page never contains invitation codes, device proofs or credentials:
-those are delivered and redeemed out-of-band in a private human terminal.
+Installers are embedded from the repository scripts so the one-link flow does
+not depend on raw.githubusercontent.com cache. No invitation codes, device
+proofs or credentials are ever included in this page or these scripts.
 """
 
 from __future__ import annotations
 
 import html
+from pathlib import Path
 import shlex
 
-INSTALLER_PS = (
-    "https://raw.githubusercontent.com/YamiDarknezz/mcp-agent/main/scripts/install.ps1"
-)
-INSTALLER_SH = (
-    "https://raw.githubusercontent.com/YamiDarknezz/mcp-agent/main/scripts/install.sh"
-)
+_SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
+
+
+def _installer(name: str) -> str:
+    return (_SCRIPTS / name).read_text(encoding="utf-8").strip()
 
 
 def _ps(value: str) -> str:
@@ -22,12 +23,13 @@ def _ps(value: str) -> str:
 
 
 def install_ps1(origin: str) -> str:
-    """PowerShell one-liner target: install, configure MCP, print next step."""
+    """PowerShell one-command installer: install, configure MCP, print next step."""
     o = _ps(origin)
     return f"""# Instalador de MCP Agent Relay (sin credenciales ni invitaciones)
 $ErrorActionPreference = 'Stop'
 $env:RELAY_SERVER = {o}
-irm {_ps(INSTALLER_PS)} | iex
+
+{_installer('install.ps1')}
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if ($userPath) {{ $env:Path = "$env:Path;$userPath" }}
@@ -41,7 +43,7 @@ if (-not $relayctl) {{
     if ($app) {{ $relayctl = $app.Source }}
 }}
 if (-not $relayctl -or -not (Test-Path $relayctl)) {{
-    throw 'No se encontro relayctl.exe; ejecuta scripts/install.ps1 manualmente.'
+    throw 'No se encontro relayctl.exe; revisa el error de instalacion anterior.'
 }}
 
 $client = 'opencode'
@@ -56,15 +58,16 @@ Write-Host "  & {_ps('$relayctl')} --server {o} invite-redeem --name 'TuNombre' 
 
 
 def install_sh(origin: str) -> str:
-    """POSIX one-liner target: install, configure MCP, print next step."""
+    """POSIX one-command installer: install, configure MCP, print next step."""
     o = shlex.quote(origin)
     return f"""#!/usr/bin/env bash
 # Instalador de MCP Agent Relay (sin credenciales ni invitaciones)
 set -euo pipefail
 export RELAY_SERVER={o}
-curl -fsSL {shlex.quote(INSTALLER_SH)} | bash
-export PATH="$HOME/.local/bin:$PATH"
 
+{_installer('install.sh')}
+
+export PATH="$HOME/.local/bin:$PATH"
 relayctl_bin="$(command -v relayctl || true)"
 if [ -z "$relayctl_bin" ]; then
   for candidate in "$HOME/.local/bin/relayctl" "$HOME/.local/share/relay/venv/bin/relayctl"; do
@@ -72,7 +75,7 @@ if [ -z "$relayctl_bin" ]; then
   done
 fi
 if [ -z "$relayctl_bin" ]; then
-  echo "No se encontro relayctl; ejecuta scripts/install.sh manualmente." >&2
+  echo "No se encontro relayctl; revisa el error de instalacion anterior." >&2
   exit 1
 fi
 

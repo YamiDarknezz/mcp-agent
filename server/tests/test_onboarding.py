@@ -31,8 +31,9 @@ class OnboardingTests(unittest.TestCase):
             self.assertIn("mcp-install", script)
             self.assertIn("--write", script)
             self.assertIn("invite-redeem", script)
-        self.assertIn(onboarding.INSTALLER_PS, ps)
-        self.assertIn(onboarding.INSTALLER_SH, sh)
+        self.assertIn("$PackageSpec", ps)
+        self.assertIn('PKG_SPEC="git+https://github.com/${REPO}.git@${REF}"', sh)
+        self.assertIn("sys.maxsize > 2**32", ps)
         self.assertIn("-CommandType Application", ps)
         self.assertIn("Relay\\venv\\Scripts\\relayctl.exe", ps)
 
