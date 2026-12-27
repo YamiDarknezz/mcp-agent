@@ -18,22 +18,35 @@ Write-Host "==> Instalando MCP Agent Relay ($Ref) en $VenvDir..." -ForegroundCol
 if (Get-Command uv -ErrorAction SilentlyContinue) {
     Write-Host "==> Detectado 'uv'; instalando herramienta aislada..."
     uv tool install --force --python ">=3.11" $PackageSpec
+    if ($LASTEXITCODE -ne 0) { throw "uv tool install fallo con codigo $LASTEXITCODE." }
 } else {
-    $PyCmd = if (Get-Command py -ErrorAction SilentlyContinue) { "py" } elseif (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { $null }
+    # cryptography no publica wheels para Windows de 32 bits; exigir Python >= 3.11 de 64 bits.
+    $Check = 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)'
+    $PyCmd = $null
+    $PyArgs = @()
+    foreach ($candidate in @(@{ Cmd = "python"; Args = @() }, @{ Cmd = "py"; Args = @("-3", "-64") })) {
+        if (Get-Command $candidate.Cmd -ErrorAction SilentlyContinue) {
+            & $candidate.Cmd @($candidate.Args) -c $Check 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                $PyCmd = $candidate.Cmd
+                $PyArgs = $candidate.Args
+                break
+            }
+        }
+    }
     if (-not $PyCmd) {
-        throw "No se encontro Python >= 3.11 ni uv. Instala Python 3.11+ desde https://www.python.org/downloads/."
+        throw "Se requiere Python >= 3.11 de 64 bits (o uv). Revisa 'py -0p' e instala Python 64 bits desde https://www.python.org/downloads/."
     }
     New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
     if (-not (Test-Path (Join-Path $VenvDir "Scripts\python.exe"))) {
-        if ($PyCmd -eq "py") {
-            & py -3.11 -m venv $VenvDir
-        } else {
-            & python -m venv $VenvDir
-        }
+        & $PyCmd @PyArgs -m venv $VenvDir
+        if ($LASTEXITCODE -ne 0) { throw "No se pudo crear el entorno virtual." }
     }
     $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
     & $VenvPy -m pip install --upgrade pip
+    if ($LASTEXITCODE -ne 0) { throw "No se pudo actualizar pip." }
     & $VenvPy -m pip install --upgrade $PackageSpec
+    if ($LASTEXITCODE -ne 0) { throw "No se pudo instalar mcp-agent-relay; revisa el error de pip anterior." }
 
     $ScriptsDir = Join-Path $VenvDir "Scripts"
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
