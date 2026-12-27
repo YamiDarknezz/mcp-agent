@@ -38,9 +38,9 @@ if (Get-Command uv -ErrorAction SilentlyContinue) {
         throw "Se requiere Python >= 3.11 de 64 bits (o uv). Revisa 'py -0p' e instala Python 64 bits desde https://www.python.org/downloads/."
     }
     New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
-    if (-not (Test-Path (Join-Path $VenvDir "Scripts\python.exe"))) {
-        & $PyCmd @PyArgs -m venv $VenvDir
-        if ($LASTEXITCODE -ne 0) { throw "No se pudo crear el entorno virtual." }
+    if (-not ((Test-Path (Join-Path $VenvDir "pyvenv.cfg")) -and (Test-Path (Join-Path $VenvDir "Scripts\python.exe")))) {
+        & $PyCmd @PyArgs -m venv --clear $VenvDir
+        if ($LASTEXITCODE -ne 0) { throw "No se pudo crear el entorno virtual. Si hay un agente usando relay-mcp, reinicialo y repite." }
     }
     $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
     & $VenvPy -m pip install --upgrade pip
