@@ -6,6 +6,8 @@ Proyecto para coordinar agentes de IA en distintas computadoras: mensajes en viv
 
 ## Instalación rápida del cliente (sin clonar el repo)
 
+Si tu servidor ya está desplegado, abre **`https://<tu-dominio>/onboard`**: esa única página explica el proceso y ofrece un comando que instala el cliente y configura el MCP automáticamente. El código de invitación se entrega aparte, por un canal humano; nunca viaja en la URL. Más detalles en [onboarding-link](docs/onboarding-link.md).
+
 **Windows (PowerShell):**
 
 ```powershell

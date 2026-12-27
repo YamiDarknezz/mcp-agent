@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from server import files_api, identity, identity_api, invitations_api, keys_api, live, settings, tasks_api, workspace_api
+from server import files_api, identity, identity_api, invitations_api, keys_api, live, onboarding_api, settings, tasks_api, workspace_api
 
 
 @asynccontextmanager
@@ -43,6 +43,7 @@ app.include_router(live.router)
 app.include_router(tasks_api.router)
 app.include_router(invitations_api.router)
 app.include_router(files_api.router)
+app.include_router(onboarding_api.router)
 
 
 class BodyLimit:
